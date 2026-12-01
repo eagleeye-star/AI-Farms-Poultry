@@ -13,6 +13,7 @@ import {
 } from './sync';
 import './App.css';
 import FinancialsModule from './FinancialsModule';
+import EggMarketModule from './EggMarketModule';
 
 // ============================================================
 // FARM ADVISOR — KNOWLEDGE BASE + ENGINE
@@ -923,6 +924,7 @@ function freshData() {
     pepper: defaultPepper(),
     goats: defaultGoats(),
     farmProfile: { farmName: '', location: '', email: '', phone: '' },
+    eggMarket: { customers: [], orders: [], production: [], settings: { farmName: 'AI Farms', crateSize: 30, currentLayers: 437, avgCratesPerDay: 14, priceMin: 40, priceMax: 45, demand3DayMin: 60, demand3DayMax: 80, lowStockAlertCrates: 5, overdueOrderDays: 2 } },
     updatedAt: new Date().toISOString(),
     schemaVersion: SCHEMA_VERSION,
   };
@@ -1074,6 +1076,7 @@ function migrate(saved) {
       cropExpenses: pepper.cropExpenses || [],
     },
     goats: { ...defaultGoats(), ...(saved.goats || {}) },
+    eggMarket: saved.eggMarket || { customers: [], orders: [], production: [], settings: { farmName: 'AI Farms', crateSize: 30, currentLayers: 437, avgCratesPerDay: 14, priceMin: 40, priceMax: 45, demand3DayMin: 60, demand3DayMax: 80, lowStockAlertCrates: 5, overdueOrderDays: 2 } },
     updatedAt: saved.updatedAt || new Date().toISOString(),
     // Always stamped with what THIS build produced, not what was read in —
     // once migrate() has run, the in-memory shape matches the current
@@ -3467,6 +3470,10 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
           className={`ws-btn${workspace === 'financials' ? ' active' : ''}`}
           onClick={() => { setWorkspace('financials'); setModal(null); }}
         >💰 Financials</button>
+        <button
+          className={`ws-btn${workspace === 'egg_market' ? ' active' : ''}`}
+          onClick={() => { setWorkspace('egg_market'); setModal(null); }}
+        >🥚 Egg Market</button>
       </div>
 
       {/* ── Global search + notification bell + tools ── */}
@@ -4255,6 +4262,14 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
           customFarms={data.customFarms || []}
           flocks={data.flocks || []}
           farmProfile={data.farmProfile}
+        />
+      )}
+
+      {workspace === 'egg_market' && (
+        <EggMarketModule
+          data={data}
+          flocks={data.flocks || []}
+          onSave={(patch) => setData((d) => touch({ ...d, ...patch }))}
         />
       )}
 
