@@ -1,9 +1,17 @@
-[
-  { "week": 1, "feedType": "Broiler Starter", "feedIntakePerBirdG": 20, "estWeightG": 185 },
-  { "week": 2, "feedType": null, "feedIntakePerBirdG": 48, "estWeightG": 465 },
-  { "week": 3, "feedType": "Broiler Grower", "feedIntakePerBirdG": 80, "estWeightG": 940 },
-  { "week": 4, "feedType": null, "feedIntakePerBirdG": 120, "estWeightG": 1560 },
-  { "week": 5, "feedType": "Broiler Finisher", "feedIntakePerBirdG": 155, "estWeightG": 2270 },
-  { "week": 6, "feedType": null, "feedIntakePerBirdG": 185, "estWeightG": 3020 },
-  { "week": 7, "feedType": null, "feedIntakePerBirdG": 200, "estWeightG": 3790 }
-]
+{
+  "ross308_broiler": [
+    { "age_days": 7,  "body_weight_g": 190,  "daily_gain_g": 23, "feed_intake_g": 155,  "fcr": 1.00 },
+    { "age_days": 14, "body_weight_g": 460,  "daily_gain_g": 39, "feed_intake_g": 435,  "fcr": 1.14 },
+    { "age_days": 21, "body_weight_g": 870,  "daily_gain_g": 59, "feed_intake_g": 920,  "fcr": 1.26 },
+    { "age_days": 28, "body_weight_g": 1395, "daily_gain_g": 75, "feed_intake_g": 1595, "fcr": 1.36 },
+    { "age_days": 35, "body_weight_g": 1965, "daily_gain_g": 81, "feed_intake_g": 2420, "fcr": 1.47 },
+    { "age_days": 42, "body_weight_g": 2567, "daily_gain_g": 86, "feed_intake_g": 3410, "fcr": 1.57 },
+    { "age_days": 49, "body_weight_g": 3141, "daily_gain_g": 82, "feed_intake_g": 4510, "fcr": 1.67 }
+  ],
+  "ross308_meta": {
+    "breed": "Ross 308",
+    "type": "broiler",
+    "source": "Aviagen Ross 308 Broiler Performance Objectives 2022",
+    "note": "Mixed sex figures. Actual performance depends on management, health, nutrition and environment."
+  }
+}
