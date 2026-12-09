@@ -15,6 +15,76 @@ const clamp = (v,min,max) => Math.min(Math.max(v,min),max);
 const addDays=(s,n)=>{ const d=new Date(s); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); };
 const daysBetween=(a,b)=>Math.round((new Date(b)-new Date(a))/(1000*60*60*24));
 
+// ── Daily Log → production ──────────────────────────────────
+// Production is NOT typed into Egg Market any more. It is the total eggs
+// collected in the Daily Log, summed across LAYER flocks only (broilers are
+// excluded), converted to crates.
+export function eggProductionFromLog(dailyLog=[], flocks=[], crateSize=30) {
+  const layerIds = new Set((flocks||[]).filter(f=>f.type==='layer').map(f=>f.id));
+  // Older entries without a flockId belonged to the original layer flock.
+  const isLayer = (r) => layerIds.has(r.flockId || 'layers');
+  const byDate = {};
+  (dailyLog||[]).forEach(r=>{
+    if(!r.date || !isLayer(r)) return;
+    const eggs = Number(r.eggs)||0;
+    const broken = Number(r.eggsCracked)||0;
+    if(!eggs && !broken) return;
+    const d = byDate[r.date] || (byDate[r.date] = { eggs:0, brokenEggs:0 });
+    d.eggs += eggs; d.brokenEggs += broken;
+  });
+  return Object.keys(byDate).sort().map(date=>({
+    id:`log_${date}`, date, source:'log',
+    eggs: byDate[date].eggs,
+    crates: Math.round((byDate[date].eggs/crateSize)*100)/100,
+    brokenEggs: byDate[date].brokenEggs,
+  }));
+}
+
+// Daily Log wins. Older hand-typed production rows are kept, and still count,
+// but only for dates the Daily Log has no eggs for (so nothing is counted twice).
+export function mergeProduction(logProd=[], manual=[]) {
+  const logDates = new Set(logProd.map(p=>p.date));
+  const kept = (manual||[]).map(p=>({...p, source:'manual', superseded: logDates.has(p.date)}));
+  return [...logProd, ...kept.filter(p=>!p.superseded)];
+}
+
+const isOpen   = (o) => o.status==='Pending' || o.status==='Partial';
+const reqDateOf = (o) => o.requestedDate || o.createdDate || '';
+
+// ── Orders entered from the main dashboard ───────────────────
+// entry: { customerName, qty, unit:'crates'|'eggs', requestedDate, dueDate, pricePerCrate }
+// Returns the new eggMarket object (matches/creates the customer by name).
+export function addDashboardEggOrder(em, entry, crateSize=30) {
+  const base = em || defaultEggMarket();
+  const name = (entry.customerName||'').trim();
+  let customers = base.customers || [];
+  let cust = customers.find(c=>(c.name||'').trim().toLowerCase()===name.toLowerCase());
+  if(!cust){
+    cust = { id: emId(), name, phone:'', category:'Individual', location:'', notes:'', createdDate: emDate() };
+    customers = [...customers, cust];
+  }
+  const qty = Number(entry.qty)||0;
+  const crates = entry.unit==='eggs' ? Math.round((qty/crateSize)*100)/100 : qty;
+  const price = Number(entry.pricePerCrate)||0;
+  const order = {
+    id: emId(), ref:`ORD-${Date.now().toString().slice(-5)}`,
+    customerId: cust.id, customerName: cust.name,
+    crates, unit: entry.unit==='eggs' ? 'eggs' : 'crates', eggs: entry.unit==='eggs' ? qty : Math.round(crates*crateSize),
+    pricePerCrate: price, total: Math.round(crates*price*100)/100,
+    status:'Pending', paymentTerm:'Cash on delivery', notes:'',
+    requestedDate: entry.requestedDate || emDate(), createdDate: emDate(),
+    dueDate: entry.dueDate || entry.requestedDate || emDate(),
+    fulfilledDate: null, source:'dashboard',
+  };
+  return { ...base, customers, orders: [...(base.orders||[]), order] };
+}
+
+export function deliverEggOrder(em, orderId, date) {
+  const base = em || defaultEggMarket();
+  return { ...base, orders: (base.orders||[]).map(o=>o.id===orderId
+    ? { ...o, status:'Fulfilled', fulfilledDate: date || emDate() } : o) };
+}
+
 export const defaultEggMarket = () => ({
   customers: [],
   orders: [],
@@ -171,7 +241,7 @@ function EMDashboard({ data, settings }) {
 function EMOrderForm({ customers, onSave, onCancel, initial }) {
   const [form, setForm] = useState(initial || {
     customerId:'', customerName:'', crates:1, pricePerCrate:40,
-    status:'Pending', dueDate: emDate(1), notes:'', paymentTerm:'Cash on delivery'
+    status:'Pending', dueDate: emDate(1), requestedDate: emDate(), fulfilledDate:'', notes:'', paymentTerm:'Cash on delivery'
   });
   const f = (k,v) => setForm(p=>({...p,[k]:v}));
   const total = (form.crates||0) * (form.pricePerCrate||0);
@@ -197,8 +267,12 @@ function EMOrderForm({ customers, onSave, onCancel, initial }) {
             </select>
           </label>
         </div>
-        <EMInput label="Due Date" type="date" value={form.dueDate} onChange={v=>f('dueDate',v)} />
-        <EMInput label="Crates" type="number" min="1" step="1" value={form.crates} onChange={v=>f('crates',+v)} required />
+        <EMInput label="Date Wanted (due)" type="date" value={form.dueDate||''} onChange={v=>f('dueDate',v)} />
+        <EMInput label="Date Requested" type="date" value={form.requestedDate||form.createdDate||''} onChange={v=>f('requestedDate',v)} />
+        {form.status==='Fulfilled' && (
+          <EMInput label="Date Fulfilled" type="date" value={form.fulfilledDate||emDate()} onChange={v=>f('fulfilledDate',v)} />
+        )}
+        <EMInput label="Crates" type="number" min="0" step="0.5" value={form.crates} onChange={v=>f('crates',+v)} required />
         <EMInput label="Price per Crate (GH₵)" type="number" min="0" step="0.5" value={form.pricePerCrate} onChange={v=>f('pricePerCrate',+v)} required />
         <EMInput label="Payment Terms" options={PAYMENT_TERMS_OPTS} value={form.paymentTerm} onChange={v=>f('paymentTerm',v)} />
         <EMInput label="Status" options={ORDER_STATUSES} value={form.status} onChange={v=>f('status',v)} />
@@ -210,7 +284,10 @@ function EMOrderForm({ customers, onSave, onCancel, initial }) {
           <button onClick={onCancel} style={{padding:'7px 16px',borderRadius:6,border:'1px solid var(--border)',
             background:'transparent',color:'var(--text)',cursor:'pointer'}}>Cancel</button>
           <button onClick={()=>onSave({...form,total,
+            // if crates were edited, the "entered as eggs" note no longer applies
+            unit: (form.unit==='eggs' && initial && initial.crates===form.crates) ? 'eggs' : 'crates',
             id: form.id||emId(), ref: form.ref||`ORD-${Date.now().toString().slice(-5)}`,
+            requestedDate: form.requestedDate||form.createdDate||emDate(),
             createdDate: form.createdDate||emDate(),
             fulfilledDate: form.status==='Fulfilled'?(form.fulfilledDate||emDate()):form.fulfilledDate||null})}
             style={{padding:'7px 16px',borderRadius:6,border:'none',background:'var(--gold)',
@@ -278,9 +355,14 @@ function EMOrders({ data, customers, onSave }) {
                 {o.customerName||'Unknown'}
               </div>
               <div style={{fontSize:12,color:'var(--text-muted)'}}>
-                {o.crates} crates × {ghc(o.pricePerCrate)} = <strong style={{color:'var(--text)'}}>{ghc(o.total)}</strong>
-                &nbsp;·&nbsp;Due: {fmtD(o.dueDate)}
+                {o.unit==='eggs' && o.eggs ? `${num2(o.eggs)} eggs (${num2(o.crates)} crates)` : `${num2(o.crates)} crates`}
+                {o.pricePerCrate>0 && <> × {ghc(o.pricePerCrate)} = <strong style={{color:'var(--text)'}}>{ghc(o.total)}</strong></>}
                 &nbsp;·&nbsp;{o.paymentTerm}
+              </div>
+              <div style={{fontSize:12,color:'var(--text-muted)',marginTop:2}}>
+                Requested: {fmtD(reqDateOf(o))}
+                &nbsp;·&nbsp;Wanted: {fmtD(o.dueDate)}
+                &nbsp;·&nbsp;Fulfilled: {o.fulfilledDate ? <span style={{color:'#4caf50'}}>{fmtD(o.fulfilledDate)}</span> : 'not yet'}
               </div>
               {o.notes && <div style={{fontSize:11,color:'var(--text-muted)',marginTop:3}}>{o.notes}</div>}
             </div>
@@ -292,6 +374,11 @@ function EMOrders({ data, customers, onSave }) {
                        o.status==='Partial'?'#D4A537':'#64b5f6'}}>
                 {o.status}
               </span>
+              {isOpen(o) && (
+                <button onClick={()=>onSave({ eggMarket: deliverEggOrder(data, o.id, emDate()) })}
+                  style={{padding:'4px 10px',borderRadius:5,border:'1px solid #4caf50',background:'transparent',
+                          color:'#4caf50',fontSize:12,cursor:'pointer'}}>✓ Delivered</button>
+              )}
               <button onClick={()=>setEditing(o)} style={{padding:'4px 10px',borderRadius:5,
                 border:'1px solid var(--border)',background:'transparent',color:'var(--text)',
                 fontSize:12,cursor:'pointer'}}>Edit</button>
@@ -332,8 +419,9 @@ function EMProductionForm({ onSave, onCancel, initial }) {
   );
 }
 
-function EMProduction({ data, onSave }) {
+function EMProduction({ data, logProd=[], settings, onSave }) {
   const { production=[] } = data;
+  const crate = settings?.crateSize || 30;
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
 
@@ -348,40 +436,168 @@ function EMProduction({ data, onSave }) {
       onSave({ eggMarket: { ...data, production: production.filter(p=>p.id!==id) } });
   };
 
-  const sorted = [...production].sort((a,b)=>b.date?.localeCompare(a.date)||0);
-  const totalCrates = production.reduce((s,p)=>s+(p.crates||0),0);
+  const logDates = new Set(logProd.map(p=>p.date));
+  const manualRows = production.map(p=>({...p, source:'manual', superseded: logDates.has(p.date)}));
+  const rows = [...logProd, ...manualRows].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+  const counted = rows.filter(p=>!p.superseded);
+  const totalCrates = counted.reduce((s,p)=>s+(p.crates||0),0);
+  const totalEggs = logProd.reduce((s,p)=>s+(p.eggs||0),0);
+  const today = emDate();
+  const last7 = counted.filter(p=>p.date>addDays(today,-7)).reduce((s,p)=>s+(p.crates||0),0);
 
   return (
     <div>
-      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:14}}>
-        <div style={{color:'var(--text-muted)',fontSize:13}}>Total logged: <strong style={{color:'var(--text)'}}>{num2(totalCrates)} crates</strong></div>
+      <div style={{background:'var(--card-bg)',border:'1px solid var(--border)',borderLeft:'4px solid var(--gold)',
+        borderRadius:8,padding:'10px 14px',marginBottom:14,fontSize:13,color:'var(--text-muted)'}}>
+        🥚 Production now comes straight from the <strong style={{color:'var(--text)'}}>Daily Log</strong> —
+        total eggs collected, all layer flocks added together ({crate} eggs = 1 crate). Nothing to type here.
+      </div>
+      <div style={{display:'flex',flexWrap:'wrap',gap:12,marginBottom:16}}>
+        <EMStatCard label="Total produced" value={`${num2(totalCrates)} crates`} sub={`${num2(totalCrates*crate)} eggs`} />
+        <EMStatCard label="Last 7 days" value={`${num2(last7)} crates`} sub={`avg ${num2(last7/7)} crates/day`} />
+        <EMStatCard label="From Daily Log" value={`${logProd.length} days`} sub={`${num2(totalEggs)} eggs`} />
+      </div>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:12,gap:8,flexWrap:'wrap'}}>
+        <div style={{fontSize:12,color:'var(--text-muted)'}}>Older typed entries below are kept. They only count for dates the Daily Log has no eggs.</div>
         <button onClick={()=>{setShowForm(true);setEditing(null);}}
-          style={{padding:'7px 16px',borderRadius:6,border:'none',background:'var(--gold)',
-                  color:'#1a1a1a',fontWeight:700,cursor:'pointer'}}>+ Log Production</button>
+          style={{padding:'5px 12px',borderRadius:6,border:'1px solid var(--border)',background:'transparent',
+                  color:'var(--text-muted)',fontSize:12,cursor:'pointer'}}>+ Add manual entry</button>
       </div>
       {(showForm && !editing) && <EMProductionForm onSave={saveProd} onCancel={()=>setShowForm(false)} />}
       {editing && <EMProductionForm initial={editing} onSave={saveProd} onCancel={()=>setEditing(null)} />}
-      {sorted.length===0
-        ? <div style={{textAlign:'center',padding:40,color:'var(--text-muted)'}}>No production records yet.</div>
-        : sorted.map(p=>(
+      {rows.length===0
+        ? <div style={{textAlign:'center',padding:40,color:'var(--text-muted)'}}>No eggs in the Daily Log yet. Log eggs collected for a layer flock and they appear here.</div>
+        : rows.map(p=>(
           <div key={p.id} style={{background:'var(--card-bg)',border:'1px solid var(--border)',
-            borderRadius:8,padding:'11px 16px',marginBottom:7,display:'flex',
+            borderRadius:8,padding:'11px 16px',marginBottom:7,display:'flex',opacity:p.superseded?0.5:1,
             justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:8}}>
             <div>
               <span style={{fontWeight:600,marginRight:12,color:'var(--gold)'}}>{fmtD(p.date)}</span>
-              <span style={{marginRight:12}}>{p.crates} crates</span>
-              {p.brokenEggs>0 && <span style={{color:'#e55',fontSize:12}}>{p.brokenEggs} broken</span>}
+              <span style={{marginRight:12}}>{num2(p.crates)} crates{p.source==='log' ? ` (${num2(p.eggs)} eggs)` : ''}</span>
+              {p.brokenEggs>0 && <span style={{color:'#e55',fontSize:12,marginRight:10}}>{p.brokenEggs} broken</span>}
+              <span style={{fontSize:11,padding:'2px 8px',borderRadius:10,
+                background:p.source==='log'?'#1a3a1a':'#2a2a2a',color:p.source==='log'?'#4caf50':'var(--text-muted)'}}>
+                {p.source==='log'?'Daily Log':p.superseded?'typed · not counted (Daily Log has this date)':'typed'}
+              </span>
               {p.notes && <div style={{fontSize:11,color:'var(--text-muted)',marginTop:2}}>{p.notes}</div>}
             </div>
-            <div style={{display:'flex',gap:8}}>
-              <button onClick={()=>setEditing(p)} style={{padding:'4px 10px',borderRadius:5,
-                border:'1px solid var(--border)',background:'transparent',color:'var(--text)',fontSize:12,cursor:'pointer'}}>Edit</button>
-              <button onClick={()=>delProd(p.id)} style={{padding:'4px 10px',borderRadius:5,
-                border:'1px solid #e55',background:'transparent',color:'#e55',fontSize:12,cursor:'pointer'}}>Del</button>
-            </div>
+            {p.source==='manual' && (
+              <div style={{display:'flex',gap:8}}>
+                <button onClick={()=>setEditing(production.find(x=>x.id===p.id))} style={{padding:'4px 10px',borderRadius:5,
+                  border:'1px solid var(--border)',background:'transparent',color:'var(--text)',fontSize:12,cursor:'pointer'}}>Edit</button>
+                <button onClick={()=>delProd(p.id)} style={{padding:'4px 10px',borderRadius:5,
+                  border:'1px solid #e55',background:'transparent',color:'#e55',fontSize:12,cursor:'pointer'}}>Del</button>
+              </div>
+            )}
           </div>
         ))
       }
+    </div>
+  );
+}
+
+// ── Demand vs Supply ───────────────────────────────────────────
+function EMDemandSupply({ data, settings }) {
+  const { orders=[], production=[] } = data;      // production here = merged (Daily Log + older typed)
+  const crate = settings?.crateSize || 30;
+  const today = emDate();
+  const live = orders.filter(o=>o.status!=='Cancelled');
+  const open = orders.filter(isOpen);
+
+  const sumP = (from,to)=>production.filter(p=>p.date>=from&&p.date<=to).reduce((s,p)=>s+(p.crates||0),0);
+  const sumReq = (from,to)=>live.filter(o=>reqDateOf(o)>=from&&reqDateOf(o)<=to).reduce((s,o)=>s+(o.crates||0),0);
+  const sumDel = (from,to)=>orders.filter(o=>o.status==='Fulfilled'&&o.fulfilledDate>=from&&o.fulfilledDate<=to).reduce((s,o)=>s+(o.crates||0),0);
+
+  const avgProd7   = sumP(addDays(today,-6), today)/7;
+  const avgDemand14 = sumReq(addDays(today,-13), today)/14;
+  const pendingCrates = open.reduce((s,o)=>s+(o.crates||0),0);
+  const overdue = open.filter(o=>o.dueDate && o.dueDate < today);
+  const gapPerDay = avgProd7 - avgDemand14;          // + = surplus, − = shortfall
+  const daysToClear = avgProd7>0 ? pendingCrates/avgProd7 : null;
+  const layers = settings?.currentLayers || 0;
+  const eggsPerBird = layers>0 ? (avgProd7*crate)/layers : 0;
+  const extraBirds = (gapPerDay<0 && eggsPerBird>0) ? Math.ceil((-gapPerDay*crate)/eggsPerBird) : 0;
+
+  const chart = Array.from({length:14},(_,i)=>{
+    const d = addDays(today, -(13-i));
+    return { date:d.slice(5), produced:Math.round(sumP(d,d)*10)/10, requested:Math.round(sumReq(d,d)*10)/10, delivered:Math.round(sumDel(d,d)*10)/10 };
+  });
+  const weeks = Array.from({length:4},(_,i)=>{
+    const to = addDays(today, -7*i), from = addDays(to,-6);
+    const p=sumP(from,to), r=sumReq(from,to), dl=sumDel(from,to);
+    return { label: i===0?'Last 7 days':`${fmtD(from).slice(0,6)} – ${fmtD(to).slice(0,6)}`, p, r, dl, gap:p-r };
+  });
+  const openSorted = [...open].sort((a,b)=>(a.dueDate||'9').localeCompare(b.dueDate||'9'));
+
+  return (
+    <div>
+      <div style={{display:'flex',flexWrap:'wrap',gap:12,marginBottom:20}}>
+        <EMStatCard label="Supply (7-day avg)" value={`${num2(avgProd7)} crates/day`} sub="from Daily Log" />
+        <EMStatCard label="Demand (14-day avg)" value={`${num2(avgDemand14)} crates/day`} sub="orders requested" />
+        <EMStatCard label={gapPerDay>=0?'Surplus':'Shortfall'} value={`${num2(Math.abs(gapPerDay))} crates/day`}
+          sub={gapPerDay>=0?'supply covers demand':'demand is ahead of supply'} color={gapPerDay>=0?'#4caf50':'#e55'} />
+        <EMStatCard label="Pending orders" value={`${num2(pendingCrates)} crates`} sub={`${open.length} order${open.length===1?'':'s'}${overdue.length?` · ${overdue.length} overdue`:''}`}
+          color={overdue.length?'#e55':'var(--gold)'} />
+        <EMStatCard label="Days to clear pending" value={daysToClear==null?'—':num2(daysToClear)} sub="at current daily supply" />
+      </div>
+
+      {gapPerDay<0 && extraBirds>0 && (
+        <div style={{padding:'10px 14px',borderRadius:7,marginBottom:16,fontSize:13,background:'#3a3010',borderLeft:'4px solid #D4A537',color:'var(--text)'}}>
+          📈 Demand is running about {num2(-gapPerDay)} crates/day above supply. At today's laying rate that is roughly
+          <strong> {extraBirds} more layers</strong> to meet it (estimate, based on {layers} layers in Settings).
+        </div>
+      )}
+
+      <div style={{background:'var(--card-bg)',border:'1px solid var(--border)',borderRadius:8,padding:16,marginBottom:20}}>
+        <div style={{fontWeight:600,marginBottom:12,color:'var(--gold)'}}>14 days: produced vs requested vs delivered (crates)</div>
+        <ResponsiveContainer width="100%" height={230}>
+          <ComposedChart data={chart}>
+            <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+            <XAxis dataKey="date" tick={{fontSize:11,fill:'var(--text-muted)'}} />
+            <YAxis tick={{fontSize:11,fill:'var(--text-muted)'}} />
+            <Tooltip contentStyle={{background:'var(--card-bg)',border:'1px solid var(--border)',borderRadius:6}} />
+            <Legend />
+            <Bar dataKey="produced" fill="#D4A537" name="Produced" radius={[3,3,0,0]} />
+            <Line type="monotone" dataKey="requested" stroke="#e55" strokeWidth={2} name="Requested" dot={false} />
+            <Line type="monotone" dataKey="delivered" stroke="#4caf50" strokeWidth={2} name="Delivered" dot={false} />
+          </ComposedChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div style={{background:'var(--card-bg)',border:'1px solid var(--border)',borderRadius:8,padding:16,marginBottom:20,overflowX:'auto'}}>
+        <div style={{fontWeight:600,marginBottom:10,color:'var(--gold)'}}>Week by week (crates)</div>
+        <table style={{width:'100%',fontSize:13,borderCollapse:'collapse'}}>
+          <thead><tr style={{color:'var(--text-muted)',textAlign:'left'}}>
+            <th style={{padding:'6px 8px'}}>Week</th><th>Produced</th><th>Requested</th><th>Delivered</th><th>Supply − demand</th>
+          </tr></thead>
+          <tbody>{weeks.map(w=>(
+            <tr key={w.label} style={{borderTop:'1px solid var(--border)'}}>
+              <td style={{padding:'7px 8px'}}>{w.label}</td>
+              <td>{num2(w.p)}</td><td>{num2(w.r)}</td><td>{num2(w.dl)}</td>
+              <td style={{color:w.gap>=0?'#4caf50':'#e55',fontWeight:600}}>{w.gap>=0?'+':''}{num2(w.gap)}</td>
+            </tr>))}
+          </tbody>
+        </table>
+      </div>
+
+      <div style={{background:'var(--card-bg)',border:'1px solid var(--border)',borderRadius:8,padding:16}}>
+        <div style={{fontWeight:600,marginBottom:10,color:'var(--gold)'}}>Still to deliver</div>
+        {openSorted.length===0
+          ? <div style={{color:'var(--text-muted)',fontSize:13}}>No pending orders. 🎉</div>
+          : openSorted.map(o=>(
+            <div key={o.id} style={{display:'flex',justifyContent:'space-between',gap:8,flexWrap:'wrap',
+              padding:'8px 0',borderTop:'1px solid var(--border)',fontSize:13}}>
+              <div>
+                <strong>{o.customerName||'Unknown'}</strong> · {num2(o.crates)} crates
+                <div style={{fontSize:11,color:'var(--text-muted)'}}>
+                  Requested {fmtD(reqDateOf(o))} · Wanted {fmtD(o.dueDate)}
+                </div>
+              </div>
+              <div style={{color:(o.dueDate&&o.dueDate<today)?'#e55':'var(--text-muted)',fontSize:12,alignSelf:'center'}}>
+                {o.dueDate ? (o.dueDate<today ? `${daysBetween(o.dueDate,today)} day(s) overdue` : o.dueDate===today ? 'due today' : `due in ${daysBetween(today,o.dueDate)} day(s)`) : ''}
+              </div>
+            </div>))}
+      </div>
     </div>
   );
 }
@@ -695,6 +911,11 @@ export default function EggMarketModule({ data, flocks, onSave }) {
 
   const em = data?.eggMarket || defaultEggMarket();
   const settings = em.settings || defaultEggMarket().settings;
+  const crate = settings.crateSize || 30;
+
+  // Production = Daily Log (layer flocks only) + older typed rows for dates the log lacks
+  const logProd = useMemo(()=>eggProductionFromLog(data?.dailyLog, flocks, crate), [data?.dailyLog, flocks, crate]);
+  const emView  = useMemo(()=>({ ...em, production: mergeProduction(logProd, em.production) }), [em, logProd]);
 
   const saveSettings = (newSettings) => {
     onSave({ eggMarket: { ...em, settings: newSettings } });
@@ -704,6 +925,7 @@ export default function EggMarketModule({ data, flocks, onSave }) {
     { id:'dashboard',  label:'📊 Dashboard' },
     { id:'orders',     label:'📦 Orders' },
     { id:'production', label:'🥚 Production' },
+    { id:'demand',     label:'📈 Demand vs Supply' },
     { id:'customers',  label:'👥 Customers' },
     { id:'reports',    label:'📄 Reports' },
     { id:'planner',    label:'🔢 Planner' },
@@ -734,11 +956,12 @@ export default function EggMarketModule({ data, flocks, onSave }) {
       </div>
 
       {/* Tab content */}
-      {tab==='dashboard'  && <EMDashboard data={em} settings={settings} />}
+      {tab==='dashboard'  && <EMDashboard data={emView} settings={settings} />}
       {tab==='orders'     && <EMOrders data={em} customers={em.customers||[]} onSave={onSave} />}
-      {tab==='production' && <EMProduction data={em} onSave={onSave} />}
+      {tab==='production' && <EMProduction data={em} logProd={logProd} settings={settings} onSave={onSave} />}
+      {tab==='demand'     && <EMDemandSupply data={emView} settings={settings} />}
       {tab==='customers'  && <EMCustomers data={em} onSave={onSave} />}
-      {tab==='reports'    && <EMReports data={em} settings={settings} />}
+      {tab==='reports'    && <EMReports data={emView} settings={settings} />}
       {tab==='planner'    && <EMPlanner settings={settings} />}
       {tab==='settings'   && <EMSettings settings={settings} onSave={saveSettings} />}
     </div>

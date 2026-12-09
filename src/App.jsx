@@ -13,7 +13,7 @@ import {
 } from './sync';
 import './App.css';
 import FinancialsModule from './FinancialsModule';
-import EggMarketModule from './EggMarketModule';
+import EggMarketModule, { addDashboardEggOrder, deliverEggOrder } from './EggMarketModule';
 
 // ============================================================
 // FARM ADVISOR — KNOWLEDGE BASE + ENGINE
@@ -2508,6 +2508,14 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
     return { ...obj, updatedAt: new Date().toISOString() };
   }
 
+  // Daily egg orders entered on the dashboard are stored in the Egg Market module's data.
+  function addEggOrder(entry) {
+    setData((d) => touch({ ...d, eggMarket: addDashboardEggOrder(d.eggMarket, entry, CRATE_SIZE) }));
+  }
+  function markEggOrderDelivered(id, date) {
+    setData((d) => touch({ ...d, eggMarket: deliverEggOrder(d.eggMarket, id, date) }));
+  }
+
   function addDailyLog(entry) {
     setData((d) => touch({ ...d, dailyLog: [...d.dailyLog, { ...entry, flockId: activeFlock.id }] }));
   }
@@ -3797,6 +3805,10 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
           totalCracked={totalCracked}
           eggsToday={eggsToday}
           eggsThisWeek={eggsThisWeek}
+          eggOpenOrders={((data.eggMarket && data.eggMarket.orders) || []).filter((o) => o.status === 'Pending' || o.status === 'Partial')}
+          eggCustomers={(data.eggMarket && data.eggMarket.customers) || []}
+          onAddEggOrder={addEggOrder}
+          onDeliverEggOrder={markEggOrderDelivered}
           weeksToPOL={weeksToPOL}
           polWeek={POL_WEEK}
           currentFeedPhase={currentFeedPhase}
@@ -4296,11 +4308,109 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
   );
 }
 
+/* ---------------- Daily egg orders (feeds the Egg Market module) ---------------- */
+
+function EggOrdersPanel({ openOrders, customers, eggsToday, onAdd, onDeliver }) {
+  const today = todayISO();
+  const blank = { customerName: '', qty: '', unit: 'crates', requestedDate: today, dueDate: today, pricePerCrate: '' };
+  const [f, setF] = useState(blank);
+  const [deliverId, setDeliverId] = useState(null);
+  const [deliverDate, setDeliverDate] = useState(today);
+  const set = (k) => (e) => setF((p) => ({ ...p, [k]: e.target.value }));
+
+  const toCrates = (o) => Number(o.crates) || 0;
+  const pendingCrates = openOrders.reduce((s, o) => s + toCrates(o), 0);
+  const sorted = [...openOrders].sort((a, b) => (a.dueDate || '9').localeCompare(b.dueDate || '9'));
+  const canAdd = f.customerName.trim() && Number(f.qty) > 0;
+
+  const submit = () => {
+    if (!canAdd) return;
+    onAdd({ ...f, customerName: f.customerName.trim() });
+    setF({ ...blank, requestedDate: f.requestedDate, dueDate: f.dueDate });
+  };
+  const fmt = (s) => (s ? new Date(s).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) : '—');
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <div className="card-title">📦 Egg orders to deliver</div>
+      <p style={{ margin: '-4px 0 12px', fontSize: 12, color: 'var(--text3, #83786A)' }}>
+        Enter each day's requests here. They go straight to the Egg Market module, and stay pending until you tick Delivered.
+        {' '}Pending: <strong style={{ color: 'var(--gold, #D4A537)' }}>{num(pendingCrates, 1)} crates</strong>
+        {' '}· Today's eggs: <strong>{num(eggsToday / CRATE_SIZE, 1)} crates</strong>
+      </p>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8, alignItems: 'end' }}>
+        <div className="field" style={{ gridColumn: 'span 2' }}>
+          <label>Customer</label>
+          <input list="egg-customers" value={f.customerName} onChange={set('customerName')} placeholder="Name" />
+          <datalist id="egg-customers">{customers.map((c) => <option key={c.id} value={c.name} />)}</datalist>
+        </div>
+        <div className="field">
+          <label>Quantity</label>
+          <input type="number" min="0" step="any" value={f.qty} onChange={set('qty')} placeholder="0" />
+        </div>
+        <div className="field">
+          <label>Unit</label>
+          <select value={f.unit} onChange={set('unit')}>
+            <option value="crates">crates</option>
+            <option value="eggs">eggs</option>
+          </select>
+        </div>
+        <div className="field">
+          <label>Date requested</label>
+          <input type="date" value={f.requestedDate} onChange={set('requestedDate')} />
+        </div>
+        <div className="field">
+          <label>Date wanted</label>
+          <input type="date" value={f.dueDate} onChange={set('dueDate')} />
+        </div>
+        <div className="field">
+          <label>Price / crate (optional)</label>
+          <input type="number" min="0" step="any" value={f.pricePerCrate} onChange={set('pricePerCrate')} placeholder="GH₵" />
+        </div>
+        <button className="btn btn-gold" onClick={submit} disabled={!canAdd}
+          style={{ background: '#D4A537', color: '#1a1200', fontWeight: 700, border: 'none', opacity: canAdd ? 1 : 0.5, cursor: canAdd ? 'pointer' : 'not-allowed' }}>+ Add order</button>
+      </div>
+
+      <div style={{ marginTop: 14 }}>
+        {sorted.length === 0 ? (
+          <div style={{ fontSize: 13, color: 'var(--text3, #83786A)', padding: '8px 0' }}>No unfulfilled orders.</div>
+        ) : sorted.map((o) => {
+          const overdue = o.dueDate && o.dueDate < today;
+          return (
+            <div key={o.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+              padding: '9px 0', borderTop: '1px solid rgba(212,165,55,0.12)', fontSize: 13 }}>
+              <div>
+                <strong>{o.customerName || 'Unknown'}</strong>
+                {' · '}{o.unit === 'eggs' && o.eggs ? `${num(o.eggs)} eggs (${num(o.crates, 1)} crates)` : `${num(o.crates, 1)} crates`}
+                <div style={{ fontSize: 11, color: 'var(--text3, #83786A)' }}>
+                  Requested {fmt(o.requestedDate || o.createdDate)} · Wanted{' '}
+                  <span style={{ color: overdue ? '#e05252' : undefined }}>{fmt(o.dueDate)}{overdue ? ' (overdue)' : ''}</span>
+                </div>
+              </div>
+              {deliverId === o.id ? (
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input type="date" value={deliverDate} onChange={(e) => setDeliverDate(e.target.value)} style={{ width: 140 }} />
+                  <button className="btn btn-green" onClick={() => { onDeliver(o.id, deliverDate); setDeliverId(null); }}>Confirm</button>
+                  <button className="btn" onClick={() => setDeliverId(null)}>✕</button>
+                </div>
+              ) : (
+                <button className="btn btn-green" onClick={() => { setDeliverId(o.id); setDeliverDate(todayISO()); }}>✓ Delivered</button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- Dashboard ---------------- */
 
 function DashboardTab({
   currentBirds, totalMortality, survivalRate, totalFeed, feedBalance,
   totalFeedCost, feedCostPerBird, henDayPct, totalEggs, totalCracked, eggsToday, eggsThisWeek,
+  eggOpenOrders = [], eggCustomers = [], onAddEggOrder, onDeliverEggOrder,
   weeksToPOL, polWeek, currentFeedPhase, standardWeight, latestSample,
   flockType, fcr, fcrTarget, totalRevenue, flockCost, flockMargin,
   feedDaysLeft, avgDailyFeed, daysSinceLitterChange, litterCondition, litterDue, manureHarvested,
@@ -4397,6 +4507,16 @@ function DashboardTab({
             foot={`${num(eggsThisWeek)} eggs, last 7 days`}
           />
         </div>
+      )}
+
+      {!isBroiler && onAddEggOrder && (
+        <EggOrdersPanel
+          openOrders={eggOpenOrders}
+          customers={eggCustomers}
+          eggsToday={eggsToday}
+          onAdd={onAddEggOrder}
+          onDeliver={onDeliverEggOrder}
+        />
       )}
 
       <div className="grid grid-4" style={{ marginTop: 16 }}>
