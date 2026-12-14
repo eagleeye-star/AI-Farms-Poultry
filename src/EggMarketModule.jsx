@@ -15,100 +15,17 @@ const clamp = (v,min,max) => Math.min(Math.max(v,min),max);
 const addDays=(s,n)=>{ const d=new Date(s); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); };
 const daysBetween=(a,b)=>Math.round((new Date(b)-new Date(a))/(1000*60*60*24));
 
-// ── Daily Log → production ──────────────────────────────────
-// Production is NOT typed into Egg Market any more. It is the total eggs
-// collected in the Daily Log, summed across LAYER flocks only (broilers are
-// excluded), converted to crates.
-export function eggProductionFromLog(dailyLog=[], flocks=[], crateSize=30) {
-  const layerIds = new Set((flocks||[]).filter(f=>f.type==='layer').map(f=>f.id));
-  // Older entries without a flockId belonged to the original layer flock.
-  const isLayer = (r) => layerIds.has(r.flockId || 'layers');
-  const byDate = {};
-  (dailyLog||[]).forEach(r=>{
-    if(!r.date || !isLayer(r)) return;
-    const eggs = Number(r.eggs)||0;
-    const broken = Number(r.eggsCracked)||0;
-    if(!eggs && !broken) return;
-    const d = byDate[r.date] || (byDate[r.date] = { eggs:0, brokenEggs:0 });
-    d.eggs += eggs; d.brokenEggs += broken;
-  });
-  return Object.keys(byDate).sort().map(date=>({
-    id:`log_${date}`, date, source:'log',
-    eggs: byDate[date].eggs,
-    crates: Math.round((byDate[date].eggs/crateSize)*100)/100,
-    brokenEggs: byDate[date].brokenEggs,
-  }));
-}
-
-// Daily Log wins. Older hand-typed production rows are kept, and still count,
-// but only for dates the Daily Log has no eggs for (so nothing is counted twice).
-export function mergeProduction(logProd=[], manual=[]) {
-  const logDates = new Set(logProd.map(p=>p.date));
-  const kept = (manual||[]).map(p=>({...p, source:'manual', superseded: logDates.has(p.date)}));
-  return [...logProd, ...kept.filter(p=>!p.superseded)];
-}
-
-const isOpen   = (o) => o.status==='Pending' || o.status==='Partial';
-const reqDateOf = (o) => o.requestedDate || o.createdDate || '';
-
-// ── Orders entered from the main dashboard ───────────────────
-// entry: { customerName, qty, unit:'crates'|'eggs', requestedDate, dueDate, pricePerCrate }
-// Returns the new eggMarket object (matches/creates the customer by name).
-export function addDashboardEggOrder(em, entry, crateSize=30) {
-  const base = em || defaultEggMarket();
-  const name = (entry.customerName||'').trim();
-  let customers = base.customers || [];
-  let cust = customers.find(c=>(c.name||'').trim().toLowerCase()===name.toLowerCase());
-  if(!cust){
-    cust = { id: emId(), name, phone:'', category:'Individual', location:'', notes:'', createdDate: emDate() };
-    customers = [...customers, cust];
-  }
-  const qty = Number(entry.qty)||0;
-  const crates = entry.unit==='eggs' ? Math.round((qty/crateSize)*100)/100 : qty;
-  const price = Number(entry.pricePerCrate)||0;
-  const order = {
-    id: emId(), ref:`ORD-${Date.now().toString().slice(-5)}`,
-    customerId: cust.id, customerName: cust.name,
-    crates, unit: entry.unit==='eggs' ? 'eggs' : 'crates', eggs: entry.unit==='eggs' ? qty : Math.round(crates*crateSize),
-    pricePerCrate: price, total: Math.round(crates*price*100)/100,
-    status:'Pending', paymentTerm:'Cash on delivery', notes:'',
-    requestedDate: entry.requestedDate || emDate(), createdDate: emDate(),
-    dueDate: entry.dueDate || entry.requestedDate || emDate(),
-    fulfilledDate: null, source:'dashboard',
-  };
-  return { ...base, customers, orders: [...(base.orders||[]), order] };
-}
-
-export function deliverEggOrder(em, orderId, date) {
-  const base = em || defaultEggMarket();
-  return { ...base, orders: (base.orders||[]).map(o=>o.id===orderId
-    ? { ...o, status:'Fulfilled', fulfilledDate: date || emDate() } : o) };
-}
-
-export const defaultEggMarket = () => ({
-  customers: [],
-  orders: [],
-  production: [],
-  settings: {
-    farmName: 'AI Farms',
-    crateSize: 30,
-    currentLayers: 437,
-    avgCratesPerDay: 14,
-    priceMin: 40,
-    priceMax: 45,
-    demand3DayMin: 60,
-    demand3DayMax: 80,
-    lowStockAlertCrates: 5,
-    overdueOrderDays: 2,
-  }
-});
+import { salePieces, deliveredWithoutSale, lastPriceFor, fmtPieces } from './eggStock';
+import { creditInfo, DEFAULT_CREDIT_DAYS } from './creditLogic';
+import { eggProductionFromLog, mergeProduction, addDashboardEggOrder, deliverEggOrder, defaultEggMarket, isOpen, reqDateOf } from './eggMarketLogic';
+export { eggProductionFromLog, mergeProduction, addDashboardEggOrder, deliverEggOrder, defaultEggMarket };
 
 const ORDER_STATUSES = ['Pending','Partial','Fulfilled','Cancelled'];
-const CUSTOMER_CATS  = ['Retailer','Wholesaler','Hotel/Restaurant','Individual','Other'];
+const CUSTOMER_CATS  = ['Reseller','Retailer','Wholesaler','Hotel/Restaurant','Individual','Other'];
 const PAYMENT_TERMS_OPTS = ['Cash on delivery','Prepaid','Net 7','Net 14','Net 30'];
 
 // ── alert engine ────────────────────────────────────────────
-function computeAlerts(orders, production, settings) {
+function computeAlerts(orders, production, settings, stockCrates) {
   const alerts = [];
   const today = emDate();
 
@@ -119,10 +36,15 @@ function computeAlerts(orders, production, settings) {
 
   const pending = orders.filter(o => o.status==='Pending' || o.status==='Partial');
   const pendingCrates = pending.reduce((s,o)=>s+(o.crates||0),0);
-  const stock = last3 - pendingCrates;
+  // Real stock from the Laying & eggs ledger (collected - cracked - sold - delivered).
+  // Falls back to the old 3-day estimate only if the app did not pass a stock figure.
+  const haveStock = typeof stockCrates === 'number';
+  const stock = (haveStock ? stockCrates : last3) - pendingCrates;
 
   if (stock < (settings.lowStockAlertCrates||5))
-    alerts.push({ type:'danger', msg:`Low stock: ~${clamp(stock,0,999)} crates available vs pending orders` });
+    alerts.push({ type:'danger', msg: haveStock
+      ? `Low stock: ${num2(clamp(stockCrates,-999,9999))} crates in stock vs ${num2(pendingCrates)} crates on pending orders (${num2(stock)} left after orders)`
+      : `Low stock: ~${clamp(stock,0,999)} crates available vs pending orders` });
 
   pending.forEach(o => {
     if(o.dueDate && o.dueDate < today)
@@ -184,10 +106,10 @@ function buildDailyChart(production, orders, days=14) {
 // ══════════════════════════════════════════════════════════════
 
 // ── Dashboard ─────────────────────────────────────────────────
-function EMDashboard({ data, settings }) {
+function EMDashboard({ data, settings, stockCrates }) {
   const { customers=[], orders=[], production=[] } = data;
   const today = emDate();
-  const alerts = computeAlerts(orders, production, settings);
+  const alerts = computeAlerts(orders, production, settings, stockCrates);
 
   const todayProd   = production.filter(p=>p.date===today).reduce((s,p)=>s+(p.crates||0),0);
   const weekProd    = production.filter(p=>p.date>=addDays(today,-7)).reduce((s,p)=>s+(p.crates||0),0);
@@ -300,14 +222,19 @@ function EMOrderForm({ customers, onSave, onCancel, initial }) {
   );
 }
 
-function EMOrders({ data, customers, onSave }) {
+function EMOrders({ data, customers, onSave, unsoldIds=[] }) {
   const { orders=[] } = data;
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
   const [filter, setFilter] = useState('All');
 
-  const saveOrder = (order) => {
-    const existing = orders.find(o=>o.id===order.id);
+  const saveOrder = (orderIn) => {
+    const existing = orders.find(o=>o.id===orderIn.id);
+    // Marking an order Fulfilled does NOT change egg stock. Stock only goes down
+    // through Sales and the Egg Stock "Eggs out" entries.
+    let order = orderIn;
+    if (order.status==='Fulfilled' && (!existing || existing.status!=='Fulfilled'))
+      order = { ...order, fulfilledDate: order.fulfilledDate || emDate() };
     const updated = existing ? orders.map(o=>o.id===order.id?order:o) : [...orders, order];
     onSave({ eggMarket: { ...data, orders: updated } });
     setShowForm(false); setEditing(null);
@@ -365,6 +292,9 @@ function EMOrders({ data, customers, onSave }) {
                 &nbsp;·&nbsp;Fulfilled: {o.fulfilledDate ? <span style={{color:'#4caf50'}}>{fmtD(o.fulfilledDate)}</span> : 'not yet'}
               </div>
               {o.notes && <div style={{fontSize:11,color:'var(--text-muted)',marginTop:3}}>{o.notes}</div>}
+              {o.status==='Fulfilled' && unsoldIds.includes(o.id) && (
+                <div style={{fontSize:11,color:'#e0a23c',marginTop:3}}>⚠ Delivered, not logged as a sale. Stock has not gone down for this. Log it in Sales.</div>
+              )}
             </div>
             <div style={{display:'flex',alignItems:'center',gap:8}}>
               <span style={{padding:'3px 10px',borderRadius:12,fontSize:12,fontWeight:600,
@@ -629,8 +559,19 @@ function EMCustomerForm({ onSave, onCancel, initial }) {
   );
 }
 
-function EMCustomerProfile({ customer, orders, onEdit, onBack }) {
+function custSales(sales, name) {
+  const nm = (name||'').trim().toLowerCase();
+  return (sales||[]).filter(s=>(s.buyer||'').trim().toLowerCase()===nm && (s.item==='Eggs (crates)'||s.item==='Eggs (pieces)'));
+}
+
+function EMCustomerProfile({ customer, orders, sales=[], creditDays=DEFAULT_CREDIT_DAYS, crate=30, onEdit, onBack }) {
   const custOrders = orders.filter(o=>o.customerId===customer.id);
+  const mySales = custSales(sales, customer.name);
+  const todayStr = emDate();
+  const boughtPcs = mySales.reduce((a,x)=>a+salePieces(x,crate),0);
+  const salesSpend = mySales.reduce((a,x)=>a+(Number(x.amount)||0),0);
+  const owedNow = mySales.reduce((a,x)=>a+creditInfo(x,todayStr,creditDays).owed,0);
+  const lastPrice = lastPriceFor(mySales, customer.name, 'Eggs (crates)');
   const totalSpend = custOrders.reduce((s,o)=>s+(o.total||0),0);
   const totalCrates = custOrders.reduce((s,o)=>s+(o.crates||0),0);
   return (
@@ -656,7 +597,27 @@ function EMCustomerProfile({ customer, orders, onEdit, onBack }) {
           <EMStatCard label="Total Crates" value={num2(totalCrates)} />
           <EMStatCard label="Total Spend" value={ghc(totalSpend)} color="#4caf50" />
         </div>
+        <div style={{display:'flex',gap:12,marginTop:12,flexWrap:'wrap'}}>
+          <EMStatCard label="Bought (sales)" value={fmtPieces(boughtPcs, crate)} />
+          <EMStatCard label="Paid for (sales)" value={ghc(salesSpend)} color="#4caf50" />
+          <EMStatCard label="Owes you" value={ghc(owedNow)} color={owedNow>0?'#e55':'#4caf50'} />
+          <EMStatCard label="Last price / crate" value={lastPrice!=null?ghc(lastPrice):'—'} />
+        </div>
       </div>
+      <div style={{fontWeight:600,marginBottom:10,color:'var(--gold)'}}>Sales history</div>
+      {mySales.length===0
+        ? <div style={{color:'var(--text-muted)',fontSize:13,marginBottom:16}}>No sales logged for this name yet. Sales match by the buyer name.</div>
+        : <div style={{marginBottom:16}}>{[...mySales].sort((a,b)=>(a.date<b.date?1:-1)).slice(0,60).map(x=>{
+            const ci = creditInfo(x, todayStr, creditDays);
+            return (
+              <div key={x.id} style={{background:'var(--card-bg)',border:'1px solid var(--border)',borderRadius:7,padding:'8px 14px',marginBottom:6,display:'flex',justifyContent:'space-between',flexWrap:'wrap',gap:6,fontSize:13}}>
+                <div>{fmtD(x.date)} · {fmtPieces(salePieces(x,crate), crate)}{x.unitPrice!=null && x.item==='Eggs (crates)' ? <> @ {ghc(x.unitPrice)}</> : null} · <strong>{ghc(x.amount)}</strong></div>
+                <div style={{color: ci.owed>0 ? (ci.overdue?'#e55':'#e0a23c') : '#4caf50'}}>
+                  {ci.owed>0 ? `Owes ${ghc(ci.owed)} · ${ci.overdue?`${ci.daysOverdue}d overdue`:`due ${fmtD(ci.dueDate)}`}` : 'Paid'}
+                </div>
+              </div>
+            );
+          })}</div>}
       <div style={{fontWeight:600,marginBottom:10,color:'var(--gold)'}}>Order History</div>
       {custOrders.length===0
         ? <div style={{color:'var(--text-muted)',fontSize:13}}>No orders yet.</div>
@@ -680,8 +641,10 @@ function EMCustomerProfile({ customer, orders, onEdit, onBack }) {
   );
 }
 
-function EMCustomers({ data, onSave }) {
+function EMCustomers({ data, onSave, sales=[], creditDays=DEFAULT_CREDIT_DAYS, crate=30 }) {
   const { customers=[], orders=[] } = data;
+  const [chip, setChip] = useState('all');
+  const todayStr = emDate();
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
   const [viewing, setViewing] = useState(null);
@@ -701,14 +664,16 @@ function EMCustomers({ data, onSave }) {
   if(viewing) {
     const c = customers.find(x=>x.id===viewing);
     if(!c) { setViewing(null); return null; }
-    return <EMCustomerProfile customer={c} orders={orders}
+    return <EMCustomerProfile customer={c} orders={orders} sales={sales} creditDays={creditDays} crate={crate}
       onEdit={()=>{setEditing(c);setViewing(null);}}
       onBack={()=>setViewing(null)} />;
   }
 
+  const owedOf = (c) => custSales(sales, c.name).reduce((a,x)=>a+creditInfo(x,todayStr,creditDays).owed,0);
   const filtered = customers.filter(c =>
-    !search || c.name?.toLowerCase().includes(search.toLowerCase()) ||
-    c.phone?.includes(search) || c.location?.toLowerCase().includes(search.toLowerCase())
+    (chip==='all' || (chip==='reseller' && c.category==='Reseller') || (chip==='owing' && owedOf(c)>0)) &&
+    (!search || c.name?.toLowerCase().includes(search.toLowerCase()) ||
+    c.phone?.includes(search) || c.location?.toLowerCase().includes(search.toLowerCase()))
   );
 
   return (
@@ -720,6 +685,13 @@ function EMCustomers({ data, onSave }) {
         <button onClick={()=>{setShowForm(true);setEditing(null);}}
           style={{padding:'7px 16px',borderRadius:6,border:'none',background:'var(--gold)',
                   color:'#1a1a1a',fontWeight:700,cursor:'pointer'}}>+ Add Customer</button>
+      </div>
+      <div style={{display:'flex',gap:6,marginBottom:12,flexWrap:'wrap'}}>
+        {[['all','All'],['reseller','Resellers'],['owing','Owing me']].map(([k,l])=>(
+          <button key={k} onClick={()=>setChip(k)} style={{padding:'5px 12px',borderRadius:14,fontSize:12,cursor:'pointer',
+            border:'1px solid '+(chip===k?'var(--gold)':'var(--border)'),background:chip===k?'rgba(212,165,55,.15)':'transparent',
+            color:chip===k?'var(--gold)':'var(--text-muted)'}}>{l}</button>
+        ))}
       </div>
       {(showForm && !editing) && <EMCustomerForm onSave={saveCust} onCancel={()=>setShowForm(false)} />}
       {editing && <EMCustomerForm initial={editing} onSave={saveCust} onCancel={()=>setEditing(null)} />}
@@ -740,6 +712,8 @@ function EMCustomers({ data, onSave }) {
                 </div>
                 <div style={{fontSize:12,color:'var(--text-muted)'}}>
                   {c.phone||'No phone'} · {c.location||'No location'} · {cOrders.length} orders · {ghc(spend)} total
+                  {(()=>{ const cs=custSales(sales,c.name); const p=cs.reduce((a,x)=>a+salePieces(x,crate),0); const ow=owedOf(c);
+                    return <>{cs.length>0 && <> · bought {fmtPieces(p,crate)}</>}{ow>0 && <span style={{color:'#e55'}}> · owes {ghc(ow)}</span>}</>; })()}
                 </div>
               </div>
               <div style={{display:'flex',gap:8}} onClick={e=>e.stopPropagation()}>
@@ -887,12 +861,14 @@ function EMSettings({ settings, onSave }) {
       <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'0 16px'}}>
         <EMInput label="Farm Name" value={form.farmName} onChange={v=>f('farmName',v)} />
         <EMInput label="Eggs per Crate" type="number" min="1" value={form.crateSize} onChange={v=>f('crateSize',+v)} />
-        <EMInput label="Current Layers" type="number" min="0" value={form.currentLayers} onChange={v=>f('currentLayers',+v)} />
+        <EMInput label={form.layersAuto ? 'Current Layers (automatic from your flocks)' : 'Current Layers'} type="number" min="0" value={form.currentLayers} onChange={v=>{ if(!form.layersAuto) f('currentLayers',+v); }} />
         <EMInput label="Avg Crates/Day" type="number" min="0" step="0.5" value={form.avgCratesPerDay} onChange={v=>f('avgCratesPerDay',+v)} />
         <EMInput label="Min Price/Crate (GH₵)" type="number" min="0" step="0.5" value={form.priceMin} onChange={v=>f('priceMin',+v)} />
         <EMInput label="Max Price/Crate (GH₵)" type="number" min="0" step="0.5" value={form.priceMax} onChange={v=>f('priceMax',+v)} />
         <EMInput label="Low Stock Alert (crates)" type="number" min="0" value={form.lowStockAlertCrates} onChange={v=>f('lowStockAlertCrates',+v)} />
         <EMInput label="Overdue Order (days)" type="number" min="1" value={form.overdueOrderDays} onChange={v=>f('overdueOrderDays',+v)} />
+        <EMInput label="Max egg age in store (days)" type="number" min="1" value={form.maxEggAgeDays ?? 5} onChange={v=>f('maxEggAgeDays',+v)} />
+        <EMInput label="Credit payment deadline (days)" type="number" min="1" value={form.creditDueDays ?? DEFAULT_CREDIT_DAYS} onChange={v=>f('creditDueDays',+v)} />
       </div>
       <div style={{display:'flex',justifyContent:'flex-end',marginTop:8}}>
         <button onClick={()=>onSave(form)}
@@ -906,20 +882,28 @@ function EMSettings({ settings, onSave }) {
 // ══════════════════════════════════════════════════════════════
 // MAIN MODULE
 // ══════════════════════════════════════════════════════════════
-export default function EggMarketModule({ data, flocks, onSave }) {
+export default function EggMarketModule({ data, flocks, onSave, stockPieces, layerBirds, alerts=null }) {
   const [tab, setTab] = useState('dashboard');
 
   const em = data?.eggMarket || defaultEggMarket();
-  const settings = em.settings || defaultEggMarket().settings;
+  const baseSettings = em.settings || defaultEggMarket().settings;
+  // Layer count follows the real flocks when there is one; the typed value is only a fallback.
+  const layersAuto = Number(layerBirds) > 0;
+  const settings = layersAuto ? { ...baseSettings, currentLayers: Number(layerBirds), layersAuto: true } : baseSettings;
   const crate = settings.crateSize || 30;
+  const stockCrates = typeof stockPieces === 'number' ? Math.round((stockPieces / crate) * 10) / 10 : undefined;
 
   // Production = Daily Log (layer flocks only) + older typed rows for dates the log lacks
   const logProd = useMemo(()=>eggProductionFromLog(data?.dailyLog, flocks, crate), [data?.dailyLog, flocks, crate]);
   const emView  = useMemo(()=>({ ...em, production: mergeProduction(logProd, em.production) }), [em, logProd]);
 
   const saveSettings = (newSettings) => {
-    onSave({ eggMarket: { ...em, settings: newSettings } });
+    const { layersAuto: _a, ...clean } = newSettings;
+    onSave({ eggMarket: { ...em, settings: layersAuto ? { ...clean, currentLayers: baseSettings.currentLayers } : clean } });
   };
+
+  const unsoldIds = useMemo(()=>deliveredWithoutSale({ sales: data?.sales, eggMarket: em }, crate).map(o=>o.id), [data?.sales, em, crate]);
+  const creditDays = Number(settings.creditDueDays)>0 ? Number(settings.creditDueDays) : DEFAULT_CREDIT_DAYS;
 
   const TABS = [
     { id:'dashboard',  label:'📊 Dashboard' },
@@ -937,6 +921,7 @@ export default function EggMarketModule({ data, flocks, onSave }) {
       <div style={{marginBottom:18}}>
         <div style={{fontSize:22,fontWeight:800,color:'var(--gold)',marginBottom:2}}>🥚 Egg Market</div>
         <div style={{fontSize:13,color:'var(--text-muted)'}}>Sales, production, customers & capacity planner</div>
+        {alerts}
       </div>
 
       {/* Tab bar */}
@@ -956,11 +941,11 @@ export default function EggMarketModule({ data, flocks, onSave }) {
       </div>
 
       {/* Tab content */}
-      {tab==='dashboard'  && <EMDashboard data={emView} settings={settings} />}
-      {tab==='orders'     && <EMOrders data={em} customers={em.customers||[]} onSave={onSave} />}
+      {tab==='dashboard'  && <EMDashboard data={emView} settings={settings} stockCrates={stockCrates} />}
+      {tab==='orders'     && <EMOrders data={em} customers={em.customers||[]} onSave={onSave} unsoldIds={unsoldIds} />}
       {tab==='production' && <EMProduction data={em} logProd={logProd} settings={settings} onSave={onSave} />}
       {tab==='demand'     && <EMDemandSupply data={emView} settings={settings} />}
-      {tab==='customers'  && <EMCustomers data={em} onSave={onSave} />}
+      {tab==='customers'  && <EMCustomers data={em} onSave={onSave} sales={data?.sales||[]} creditDays={creditDays} crate={crate} />}
       {tab==='reports'    && <EMReports data={emView} settings={settings} />}
       {tab==='planner'    && <EMPlanner settings={settings} />}
       {tab==='settings'   && <EMSettings settings={settings} onSave={saveSettings} />}
