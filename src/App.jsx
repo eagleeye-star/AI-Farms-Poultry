@@ -27,6 +27,8 @@ import { GrowthTab, HealthTab, LayingEggsTab, MedForm, VaxForm, WeightForm } fro
 import { AutoBackupsModal, BuyerAdvancesTab, SaleForm, SalesTab } from './modules/sales';
 import { BroodingTab } from './modules/brooding';
 import { FarmProfileForm, FlockForm } from './modules/harvest';
+import { LayerPlanCard } from './modules/layerPlan';
+import { diseaseForKey, reminderItems, vaccineTemplate } from './layerProgramme';
 import { PepperWorkspace } from './modules/pepperWorkspace';
 import { GoatWorkspace } from './modules/goats';
 import { FarmWorkspace, FarmsWorkspace } from './modules/farms';
@@ -36,6 +38,24 @@ import { InvoiceModal } from './modules/exportCenter';
 const FinancialsModule = React.lazy(() => import('./FinancialsModule'));
 const EggMarketModule = React.lazy(() => import('./EggMarketModule'));
 const EggStockModule = React.lazy(() => import('./EggStockModule'));
+
+// If one screen ever crashes, show what happened instead of a blank page.
+class AppErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  render() {
+    if (!this.state.err) return this.props.children;
+    const msg = String((this.state.err && (this.state.err.stack || this.state.err.message)) || this.state.err).slice(0, 1500);
+    return (
+      <div style={{ padding: 20, color: '#F0E6D0', background: '#16120C', minHeight: '100vh', fontFamily: 'sans-serif' }}>
+        <h2 style={{ color: '#D4A537' }}>Something went wrong on this screen</h2>
+        <p style={{ fontSize: 14 }}>Your data is safe. Nothing was deleted. Reload to try again, and send this message so it can be fixed.</p>
+        <pre style={{ whiteSpace: 'pre-wrap', fontSize: 11, background: '#26211A', padding: 10, borderRadius: 8 }}>{msg}</pre>
+        <button style={{ padding: '10px 16px', borderRadius: 8, border: 'none', background: '#D4A537', fontWeight: 700 }} onClick={() => window.location.reload()}>Reload</button>
+      </div>
+    );
+  }
+}
 
 export default function AppRoot() {
   const [activeProfile, setActiveProfile] = useState(getActiveProfile);
@@ -62,6 +82,7 @@ export default function AppRoot() {
   return (
     <ThemeContext.Provider value={{ theme, toggleTheme }}>
       <ToastConfirmProvider>
+        <AppErrorBoundary>
         <AppInner
           profileId={activeProfile.id}
           profileName={activeProfile.name}
@@ -71,6 +92,7 @@ export default function AppRoot() {
             setActiveProfile(null);
           }}
         />
+        </AppErrorBoundary>
       </ToastConfirmProvider>
     </ThemeContext.Provider>
   );
@@ -593,6 +615,23 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
         : v)),
     }));
   }
+  /** Tick (or untick) a layer-programme job. A ticked vaccine also confirms the matching planned shot in Health. */
+  function togglePlanCheck({ id, day, key, date, item }) {
+    setData((d) => {
+      const list = d.planChecks || [];
+      if (list.some((c) => c.id === id)) return touch({ ...d, planChecks: list.filter((c) => c.id !== id) });
+      let vax = d.vax;
+      if (item && item.kind === 'vaccine') {
+        const disease = diseaseForKey(key);
+        vax = d.vax.map((v) => (v.flockId === activeFlock.id && v.status === 'planned' && (v.dueDate || v.date) === date && v.disease === disease
+          ? { ...v, status: 'done', date: todayISO() } : v));
+      }
+      return touch({ ...d, vax, planChecks: [...list, { id, flockId: activeFlock.id, day, key, date, doneAt: todayISO() }] });
+    });
+  }
+  function setLayerBreed(breed) {
+    setData((d) => touch({ ...d, flocks: d.flocks.map((f) => (f.id === activeFlock.id ? { ...f, layerBreed: breed } : f)) }));
+  }
   function deleteVax(id) {
     setData((d) => touch({ ...d, vax: d.vax.filter((v) => v.id !== id) }));
   }
@@ -805,12 +844,19 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
 
   /** Load a breed vaccination programme, skipping any shot already recorded. */
   function applyVaxTemplate() {
-    const tpl = VAX_TEMPLATES[activeFlock.standardKey] || [];
+    const isHylineLayer = activeFlock.type === 'layer' && activeFlock.standardKey === 'hyline_layer';
+    const tpl = isHylineLayer ? vaccineTemplate() : (VAX_TEMPLATES[activeFlock.standardKey] || []);
+    // The Hatchline chart replaces the older generic layer dates: planned
+    // (not yet done) dates that came from the old template are swapped out.
+    const oldPlanned = isHylineLayer
+      ? data.vax.filter((v) => v.flockId === activeFlock.id && v.status === 'planned' && /from layer programme$/.test(v.notes || '') && !/Hatchline/.test(v.notes || ''))
+      : [];
+    const oldIds = new Set(oldPlanned.map((v) => v.id));
     // Dedupe on dueDate, not date — confirming a shot as "done" rewrites
     // date to the confirmation day, so date is not stable, but dueDate is
     // never touched after the entry is created.
     const existing = new Set(
-      data.vax.filter((v) => v.flockId === activeFlock.id)
+      data.vax.filter((v) => v.flockId === activeFlock.id && !oldIds.has(v.id))
         .map((v) => `${v.disease}|${v.dueDate || v.date}`)
     );
     const rows = tpl.map((t) => {
@@ -818,7 +864,7 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
       return {
         id: newId(), flockId: activeFlock.id, date, dueDate: date,
         disease: t.disease, vaccine: t.vaccine, method: t.route,
-        notes: `Day ${t.day} — from ${activeFlock.type} programme`,
+        notes: isHylineLayer ? `Day ${t.day} — Hatchline chart, from layer programme` : `Day ${t.day} — from ${activeFlock.type} programme`,
         status: 'planned',
       };
     }).filter((r) => !existing.has(`${r.disease}|${r.date}`));
@@ -826,8 +872,8 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
       showToast('This programme is already loaded for this flock.');
       return;
     }
-    setData((d) => touch({ ...d, vax: [...d.vax, ...rows] }));
-    showToast(`Loaded ${rows.length} vaccination dates for ${activeFlock.flockName} — check them against your vet's advice.`, 'green');
+    setData((d) => touch({ ...d, vax: [...d.vax.filter((v) => !oldIds.has(v.id)), ...rows] }));
+    showToast(`Loaded ${rows.length} vaccination dates for ${activeFlock.flockName}${oldIds.size ? ` (replaced ${oldIds.size} older planned dates)` : ''} — check them against your vet's advice.`, 'green');
   }
 
   function saveFlock(flock) {
@@ -1864,6 +1910,18 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
       </nav>
 
       {tab === 'dashboard' && eggAlertsNode}
+      {tab === 'dashboard' && activeFlock.type === 'layer' && (
+        <LayerPlanCard
+          flock={activeFlock}
+          today={todayStr}
+          currentBirds={currentBirds}
+          hasEggs={totalEggs > 0}
+          sampleG={latestSample && latestSample.avgWeightG}
+          checks={(data.planChecks || []).filter((c) => c.flockId === activeFlock.id)}
+          onToggle={togglePlanCheck}
+          onSetBreed={setLayerBreed}
+        />
+      )}
       {tab === 'dashboard' && (
         <DashboardTab
           currentBirds={currentBirds}
@@ -2072,6 +2130,7 @@ function AppInner({ profileId, profileName, farmName, onSwitchProfile }) {
           reminders={data.reminders || []}
           scope="poultry"
           autoItems={[
+            ...reminderItems(activeFlock, todayStr, data.planChecks || []),
             ...vaxPending.map((v) => ({
               id: `vax-${v.id}`,
               title: `${v.disease || v.vaccine} vaccination — confirm in Health`,

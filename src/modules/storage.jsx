@@ -77,9 +77,22 @@ export function getActiveProfile() {
  */
 export const SCHEMA_VERSION = 1;
 
+// A breed-standard file may be a plain list of rows, or an object that holds the list
+// under a key (for example { ross308_broiler: [...], ross308_meta: {...} }). Always
+// hand the rest of the app a list, so a file in either shape cannot crash the flock page.
+export function normStandard(raw, fallback = []) {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object') {
+    for (const k of ['ross308_broiler', 'rows', 'data', 'standard']) if (Array.isArray(raw[k])) return raw[k];
+    const firstList = Object.values(raw).find((v) => Array.isArray(v));
+    if (firstList) return firstList;
+  }
+  return fallback;
+}
+
 export const STANDARDS = {
   hyline_layer: SEED.feedStandard,
-  ross308_broiler: ROSS308,
+  ross308_broiler: normStandard(ROSS308),
 };
 
 /* ---------------- utils ---------------- */
@@ -138,7 +151,7 @@ export function standardWeightForWeek(week, standard) {
 }
 
 export function polWeek(standard) {
-  const list = standard || FEED_STANDARD;
+  const list = Array.isArray(standard) ? standard : FEED_STANDARD;
   const layer = list.find((r) => (r.feedType || '').toLowerCase().includes('layer'));
   return layer ? layer.week : 21;
 }
@@ -242,6 +255,7 @@ function freshData() {
     sales: [],
     eggOutflows: [],  // eggs that left another way: broken in store, staff, gift, home use
     eggCounts: [],    // physical egg counts (evening count): counted, expected, variance, reason, who counted
+    planChecks: [],   // layer programme jobs ticked as done (id = plan:flock:day:key)
     reminders: [],
     litter: [],       // litter laid / topped up / changed / harvested as manure
     expenses: [],     // whole-farm general costs (labour, transport, utilities) + staff payments
@@ -283,7 +297,7 @@ export function dataRichness(d) {
     (d.dailyLog || []).length + (d.feed || []).length + (d.meds || []).length +
     (d.vax || []).length + (d.weightSamples || []).length + (d.sales || []).length +
     (d.litter || []).length + (d.expenses || []).length + (d.staff || []).length +
-    (d.eggOutflows || []).length + (d.eggCounts || []).length +
+    (d.eggOutflows || []).length + (d.eggCounts || []).length + (d.planChecks || []).length +
     (d.reminders || []).length + (d.recipes || []).length + (d.invoices || []).length +
     (d.buyers || []).length + (d.buyerAdvances || []).length + (d.drugStock || []).length + (d.dailyTasks || []).length + (d.pettyCosts || []).length +
     (d.bsf?.batches || []).length +
@@ -377,6 +391,7 @@ export function migrate(saved) {
     sales: saved.sales || [],
     eggOutflows: saved.eggOutflows || [],
     eggCounts: saved.eggCounts || [],
+    planChecks: saved.planChecks || [],
     reminders: saved.reminders || [],
     litter: saved.litter || [],
     expenses: saved.expenses || [],
