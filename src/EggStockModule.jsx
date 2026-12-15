@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { buildFarmEggLedger, eggDayView, expectedStockAt, fmtPieces, splitPieces, toPieces, varianceHistory,
+import { buildFarmEggLedger, countTiming, eggDayView, expectedStockAt, fmtPieces, splitPieces, toPieces, varianceHistory,
   OUTFLOW_REASONS, DEFAULT_MAX_EGG_AGE, salePieces } from './eggStock';
 import { creditInfo, owedByBuyer, DEFAULT_CREDIT_DAYS } from './creditLogic';
 import { fmtDate, num, todayISO } from './modules/storage';
@@ -52,6 +52,17 @@ export default function EggStockModule({ data, crateSize = 30, settings = {}, on
   const TABS = [['today', '📅 Today'], ['count', '🔢 Count'], ['out', '📤 Eggs out'], ['owed', '💸 Who owes me'], ['history', '📈 History']];
 
   function addRecord(key, rec) { onUpdate((d) => ({ ...d, [key]: [...(d[key] || []), rec] })); }
+  /** Switch an existing count between Start of day and End of day; its gap is recomputed against the books. */
+  function retimeCount(id, timing) {
+    onUpdate((d) => {
+      const rec = (d.eggCounts || []).find((c) => c.id === id);
+      if (!rec) return d;
+      const rest = { ...d, eggCounts: (d.eggCounts || []).filter((c) => c.id !== id) };
+      const expected = expectedStockAt(rest, rec.date, crateSize, timing);
+      const variance = Number(rec.countedPieces || 0) - expected;
+      return { ...d, eggCounts: d.eggCounts.map((c) => (c.id === id ? { ...c, timing, expectedPieces: expected, variance } : c)) };
+    });
+  }
   function removeRecord(key, id) { onUpdate((d) => ({ ...d, [key]: (d[key] || []).filter((r) => r.id !== id) })); }
   function saveRule(k, v) {
     onUpdate((d) => ({ ...d, eggMarket: { ...(d.eggMarket || { customers: [], orders: [], production: [] }),
@@ -71,7 +82,7 @@ export default function EggStockModule({ data, crateSize = 30, settings = {}, on
       </div>
 
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
-        {tile('In store now (books)', fmtPieces(ledger.stock, crateSize), ledger.stock < 0 ? '#e05c5c' : undefined, `${num(ledger.stock)} eggs`)}
+        {tile('Stock now', fmtPieces(ledger.stock, crateSize), ledger.stock < 0 ? '#e05c5c' : undefined, `${num(ledger.stock)} eggs`)}
         {tile('Oldest eggs', ledger.aging.lots.length ? `${ledger.aging.oldestAge} days` : '—',
           ledger.aging.oldPieces > 0 ? '#e0a23c' : undefined,
           ledger.aging.oldPieces > 0 ? `${fmtPieces(ledger.aging.oldPieces, crateSize)} past ${maxAge} days` : `limit ${maxAge} days`)}
@@ -94,7 +105,7 @@ export default function EggStockModule({ data, crateSize = 30, settings = {}, on
       )}
       {tab === 'count' && (
         <CountTab data={data} date={date} setDate={setDate} crateSize={crateSize} staff={staff}
-          onSave={(rec) => addRecord('eggCounts', rec)} onDeleteLast={(id) => removeRecord('eggCounts', id)} />
+          onSave={(rec) => addRecord('eggCounts', rec)} onDeleteLast={(id) => removeRecord('eggCounts', id)} onRetime={retimeCount} />
       )}
       {tab === 'out' && (
         <OutTab data={data} crateSize={crateSize} staff={staff} today={today}
@@ -143,14 +154,14 @@ function TodayTab({ day, date, setDate, today, crateSize, ledger, maxAge, credit
       </div>
 
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-        {tile('Opening', fmtPieces(day.opening, crateSize), undefined, 'from last count or books')}
-        {tile('Produced', fmtPieces(day.produced, crateSize), '#6abf6a', 'from the Daily Log')}
-        {tile('Expected closing', fmtPieces(day.expectedClosing, crateSize), undefined, `${num(day.expectedClosing)} eggs`)}
+        {tile('Opening', fmtPieces(day.opening, crateSize), undefined, day.startCount ? `start-of-day count, ${day.startCount.countedBy || 'someone'} ${timeOf(day.startCount.savedAt)}` : 'from last count or books')}
+        {tile('+ Produced', fmtPieces(day.produced - day.cracked, crateSize), '#6abf6a', day.cracked ? `${num(day.produced)} laid, ${num(day.cracked)} cracked` : 'from the Daily Log')}
+        {tile('Expected closing', fmtPieces(day.expectedClosing, crateSize), undefined, `${num(day.expectedClosing)} eggs after sales and eggs out`)}
         {cnt
           ? tile('Counted', fmtPieces(cnt.countedPieces, crateSize),
               day.variance === 0 ? '#6abf6a' : '#e0a23c',
               `${cnt.countedBy || 'Someone'} at ${timeOf(cnt.savedAt)}`)
-          : tile('Counted', 'Not yet', '#888', 'evening count missing')}
+          : tile('End-of-day count', 'Not yet', '#888', 'optional check at night')}
       </div>
 
       {cnt && (
@@ -160,7 +171,7 @@ function TodayTab({ day, date, setDate, today, crateSize, ledger, maxAge, credit
             : <>Variance: <strong style={{ color: '#e0a23c' }}>{day.variance > 0 ? '+' : ''}{fmtPieces(day.variance, crateSize)}</strong> ({day.variance > 0 ? 'more' : 'fewer'} than expected). Reason: {cnt.reason || '—'}{cnt.note ? `, ${cnt.note}` : ''}</>}
         </div>
       )}
-      {!cnt && <button className="btn btn-gold" onClick={onCount}>Do the count for {fmtDate(date)}</button>}
+      {!cnt && <button className="btn btn-gold" onClick={onCount}>{day.startCount ? 'Do the end-of-day count' : 'Do the count'} for {fmtDate(date)}</button>}
 
       <div className="card" style={{ margin: 0 }}>
         <div className="card-title">Where the eggs went on {fmtDate(date)}</div>
@@ -230,14 +241,19 @@ function TodayTab({ day, date, setDate, today, crateSize, ledger, maxAge, credit
 }
 
 /* ───────────── COUNT ───────────── */
-function CountTab({ data, date, setDate, crateSize, staff, onSave }) {
+function CountTab({ data, date, setDate, crateSize, staff, onSave, onRetime }) {
   const [who, setWho] = useState('');
   const [crates, setCrates] = useState('');
   const [loose, setLoose] = useState('');
   const [reason, setReason] = useState('');
   const [note, setNote] = useState('');
   const [saved, setSaved] = useState(null);
-  const expected = expectedStockAt(data, date, crateSize);
+  // Start of day = opening stock (the day's eggs are added on top). End of day = a check against the books.
+  // Default: Start of day while the day has no eggs logged yet, End of day once it has. A manual choice sticks.
+  const dayHasEggs = useMemo(() => eggDayView(data, date, crateSize).produced > 0, [data, date, crateSize]);
+  const [pick, setPick] = useState(null); // { date, timing }
+  const timing = pick && pick.date === date ? pick.timing : (dayHasEggs ? 'end' : 'start');
+  const expected = expectedStockAt(data, date, crateSize, timing);
   const entered = crates !== '' || loose !== '';
   const counted = toPieces(crates, loose, crateSize);
   const variance = counted - expected;
@@ -249,7 +265,7 @@ function CountTab({ data, date, setDate, crateSize, staff, onSave }) {
     if (!canSave) return;
     const person = staff.find((s) => s.id === who);
     const rec = {
-      id: newId(), date, savedAt: new Date().toISOString(),
+      id: newId(), date, timing, savedAt: new Date().toISOString(),
       countedPieces: counted, expectedPieces: expected, variance,
       reason: variance === 0 ? null : reason, note: note || null,
       countedBy: who === 'owner' ? 'Owner' : (person ? person.name : who), countedById: who === 'owner' ? null : who,
@@ -264,7 +280,16 @@ function CountTab({ data, date, setDate, crateSize, staff, onSave }) {
       <div style={{ ...box }}>
         <div style={{ fontSize: 12, color: '#888' }}>The books say there should be</div>
         <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--gold, #D4A537)' }}>{fmtPieces(expected, crateSize)}</div>
-        <div style={{ fontSize: 11, color: '#777' }}>{num(expected)} eggs at the end of {fmtDate(date)}</div>
+        <div style={{ fontSize: 11, color: '#777' }}>{num(expected)} eggs {timing === 'start' ? `at the start of ${fmtDate(date)} (what was left from the day before)` : `at the end of ${fmtDate(date)}`}</div>
+      </div>
+
+      <div className="form-grid">
+        <Field label="When did you count?" span2>
+          <select value={timing} onChange={(e) => setPick({ date, timing: e.target.value })}>
+            <option value="start">Start of day (before today's eggs): today's eggs are added on top</option>
+            <option value="end">End of day: a check against the books</option>
+          </select>
+        </Field>
       </div>
 
       <div className="form-grid">
@@ -306,16 +331,29 @@ function CountTab({ data, date, setDate, crateSize, staff, onSave }) {
       {!canSave && needReason && !reason && <div style={{ fontSize: 12, color: '#e0a23c' }}>A reason is needed before the day can close.</div>}
 
       <div style={{ fontSize: 11, color: '#777' }}>
-        A count is the truth for its date. Sales or eggs out you log later for the same date will explain the gap, but will not take eggs out a second time.
+        {timing === 'start'
+          ? 'A start-of-day count is your opening stock. The eggs you log in the Daily Log that day, and any sales or eggs out, are worked out from it.'
+          : 'An end-of-day count is the truth for its date. Sales or eggs out you log later for the same date will explain the gap, but will not take eggs out a second time.'}
       </div>
       {saved && (
         <div style={{ ...box, borderColor: '#6abf6a66' }}>
-          ✓ Saved by {saved.countedBy} at {timeOf(saved.savedAt)}. Stock is now {fmtPieces(saved.countedPieces, crateSize)}, and tomorrow starts from here.
+          ✓ Saved by {saved.countedBy} at {timeOf(saved.savedAt)}. {saved.timing === 'start'
+            ? `Opening stock for ${fmtDate(saved.date)} is ${fmtPieces(saved.countedPieces, crateSize)}. Eggs logged that day are added to it.`
+            : `Stock is now ${fmtPieces(saved.countedPieces, crateSize)}, and tomorrow starts from here.`}
         </div>
       )}
       {prev.length > 0 && (
         <div style={{ fontSize: 12, color: '#888' }}>
-          Counts already saved for this day: {prev.map((c) => `${c.countedBy} ${timeOf(c.savedAt)} (${fmtPieces(c.countedPieces, crateSize)})`).join(', ')}. The latest one is used.
+          Counts already saved for this day:
+          {prev.map((c) => (
+            <div key={c.id} style={{ marginTop: 4 }}>
+              {countTiming(c) === 'start' ? 'Start of day' : 'End of day'}: {c.countedBy} {timeOf(c.savedAt)} ({fmtPieces(c.countedPieces, crateSize)}){' '}
+              <button className="link-btn" onClick={() => onRetime && onRetime(c.id, countTiming(c) === 'start' ? 'end' : 'start')}>
+                make it {countTiming(c) === 'start' ? 'End of day' : 'Start of day'}
+              </button>
+            </div>
+          ))}
+          The latest of each kind is used.
         </div>
       )}
     </div>
@@ -447,11 +485,12 @@ function HistoryTab({ data, crateSize }) {
       </div>
       <div className="table-wrap">
         <table className="data">
-          <thead><tr><th>Date</th><th>Counted by</th><th>Books said</th><th>Counted</th><th>Gap</th><th>Reason</th></tr></thead>
+          <thead><tr><th>Date</th><th>When</th><th>Counted by</th><th>Books said</th><th>Counted</th><th>Gap</th><th>Reason</th></tr></thead>
           <tbody>
             {list.slice(0, 120).map((c) => (
               <tr key={c.id}>
                 <td className="mono">{fmtDate(c.date)} {timeOf(c.savedAt)}</td>
+                <td>{countTiming(c) === 'start' ? 'Start of day' : 'End of day'}</td>
                 <td>{c.countedBy || '—'}</td>
                 <td className="mono">{fmtPieces(c.expectedPieces, crateSize)}</td>
                 <td className="mono">{fmtPieces(c.countedPieces, crateSize)}</td>

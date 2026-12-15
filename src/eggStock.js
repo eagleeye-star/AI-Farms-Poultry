@@ -62,6 +62,13 @@ export function fmtPieces(pieces, crateSize = 30) {
 
 const KIND_ORDER = { collected: 0, cracked: 1, sold: 1, outflow: 1, count: 2 };
 
+// A count is either taken at the START of its day (before that day's eggs: it is
+// the opening stock, and the day's eggs, sales and eggs out are applied on top)
+// or at the END of the day (the default, and how every older count behaves: it
+// is the truth for the day and replaces the calculated balance).
+export const countTiming = (c) => (c && c.timing === 'start' ? 'start' : 'end');
+const orderOf = (e) => (e.kind === 'count' && countTiming(e.ref) === 'start' ? -1 : (KIND_ORDER[e.kind] ?? 1));
+
 function collectEvents(data, crateSize, opts = {}) {
   const flocks = data.flocks || [];
   const log = (data.dailyLog || []).filter((r) => isLayerRow(r, flocks));
@@ -69,6 +76,8 @@ function collectEvents(data, crateSize, opts = {}) {
   const outflows = data.eggOutflows || [];
   let counts = data.eggCounts || [];
   if (opts.countsBefore) counts = counts.filter((c) => c.date < opts.countsBefore);
+  // books for the end of a day, ignoring the end-of-day counts already saved for that day
+  if (opts.skipEndCountsOn) counts = counts.filter((c) => c.date !== opts.skipEndCountsOn || countTiming(c) === 'start');
   const events = [
     ...log.filter((r) => num(r.eggs) > 0).map((r) => ({ date: r.date, delta: num(r.eggs), kind: 'collected', ref: r })),
     ...log.filter((r) => num(r.eggsCracked) > 0).map((r) => ({ date: r.date, delta: -num(r.eggsCracked), kind: 'cracked', ref: r })),
@@ -80,7 +89,7 @@ function collectEvents(data, crateSize, opts = {}) {
   const kept = upTo ? events.filter((e) => e.date <= upTo) : events;
   kept.sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-    const ko = (KIND_ORDER[a.kind] ?? 1) - (KIND_ORDER[b.kind] ?? 1);
+    const ko = orderOf(a) - orderOf(b);
     if (ko !== 0) return ko;
     if (a.kind === 'count') return String(a.ref.savedAt || '').localeCompare(String(b.ref.savedAt || ''));
     return 0;
@@ -149,8 +158,9 @@ export function buildFarmEggLedger(data, crateSize = 30, opts = {}) {
 
 // What the app expects to be in the store at the END of `date`, ignoring any
 // count already saved for that date (so a re-count is compared with the books).
-export function expectedStockAt(data, date, crateSize = 30) {
-  return buildFarmEggLedger(data, crateSize, { upTo: date, countsBefore: date }).stock;
+export function expectedStockAt(data, date, crateSize = 30, timing = 'end') {
+  if (timing === 'start') return openingStockAt(data, date, crateSize);
+  return buildFarmEggLedger(data, crateSize, { upTo: date, skipEndCountsOn: date }).stock;
 }
 
 // Stock at the START of `date` (= end of the day before, last count applied)
@@ -161,7 +171,7 @@ export function openingStockAt(data, date, crateSize = 30) {
 
 // One day's story: produced, where it went, closing count, variance.
 export function eggDayView(data, date, crateSize = 30) {
-  const opening = openingStockAt(data, date, crateSize);
+  const booksOpening = openingStockAt(data, date, crateSize);
   const flocks = data.flocks || [];
   const log = (data.dailyLog || []).filter((r) => r.date === date && isLayerRow(r, flocks));
   const produced = log.reduce((s, r) => s + num(r.eggs), 0);
@@ -170,11 +180,16 @@ export function eggDayView(data, date, crateSize = 30) {
   const soldPieces = sales.reduce((s, r) => s + salePieces(r, crateSize), 0);
   const outflows = (data.eggOutflows || []).filter((o) => o.date === date);
   const outPieces = outflows.reduce((s, o) => s + num(o.pieces), 0);
-  const expectedClosing = opening + produced - cracked - soldPieces - outPieces;
   const counts = (data.eggCounts || []).filter((c) => c.date === date)
     .sort((a, b) => String(a.savedAt || '').localeCompare(String(b.savedAt || '')));
-  const count = counts.length ? counts[counts.length - 1] : null;
-  return { date, opening, produced, cracked, sales, soldPieces, outflows, outPieces, expectedClosing, count, counts,
+  const startCounts = counts.filter((c) => countTiming(c) === 'start');
+  const endCounts = counts.filter((c) => countTiming(c) === 'end');
+  const startCount = startCounts.length ? startCounts[startCounts.length - 1] : null;
+  const count = endCounts.length ? endCounts[endCounts.length - 1] : null; // the end-of-day count
+  // a start-of-day count is the real opening stock; the day's eggs are added on top
+  const opening = startCount ? num(startCount.countedPieces) : booksOpening;
+  const expectedClosing = opening + produced - cracked - soldPieces - outPieces;
+  return { date, opening, booksOpening, startCount, produced, cracked, sales, soldPieces, outflows, outPieces, expectedClosing, count, counts,
     variance: count ? num(count.countedPieces) - expectedClosing : null };
 }
 
